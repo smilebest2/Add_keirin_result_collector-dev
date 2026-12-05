@@ -1,0 +1,68 @@
+name: Import Recovered DB
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release containing the recovered keirin.db
+        required: true
+        type: string
+      sha256:
+        description: Expected SHA-256 of keirin.db
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  import:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    concurrency:
+      group: collect-keirin-results
+      cancel-in-progress: false
+    steps:
+      - name: Download recovered DB
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p data/.restore-db
+          gh release download "$RELEASE_TAG" --pattern keirin.db --dir data/.restore-db
+      - name: Verify recovered DB
+        env:
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, sqlite3
+          from pathlib import Path
+          p = Path('data/.restore-db/keirin.db')
+          with p.open('rb') as f:
+              digest = hashlib.file_digest(f, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else None
+          if digest is None:
+              h = hashlib.sha256()
+              with p.open('rb') as f:
+                  for block in iter(lambda: f.read(1024 * 1024), b''):
+                      h.update(block)
+              digest = h.hexdigest()
+          assert digest == os.environ['EXPECTED_SHA256'].lower(), 'SHA-256 mismatch'
+          with sqlite3.connect(p.resolve().as_uri() + '?mode=ro', uri=True) as conn:
+              integrity = conn.execute('PRAGMA integrity_check').fetchall()
+              assert integrity == [('ok',)], integrity
+              count, first, last = conn.execute('SELECT COUNT(DISTINCT m.race_id), MIN(m.race_date), MAX(m.race_date) FROM race_master m JOIN race_result r USING(race_id)').fetchone()
+              assert count > 0, 'No results'
+          report = {'sha256': digest, 'integrity': 'ok', 'result_races': count, 'first_date': first, 'last_date': last}
+          print(json.dumps(report))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('```json\n' + json.dumps(report, indent=2) + '\n```\n')
+          p.replace('data/keirin.db')
+          PY
+      - name: Publish recovered DB for daily restore
+        uses: actions/upload-artifact@v7
+        with:
+          name: keirin-db-backup
+          path: data/keirin.db
+          retention-days: 30
+          if-no-files-found: error
